@@ -97,6 +97,8 @@ python3 src/test_latency_model.py  # pins the derived payload arithmetic. No dat
 python3 src/build_corpus.py   # -> data/tokens_<domain>.npy
 python3 src/collect.py        # the one model run  -> data/trace_<domain>.npz
 python3 src/sweep.py          # -> out/sweep.csv
+python3 src/test_placement.py # validates the placement search on synthetic marginals
+python3 src/placement.py      # -> out/placement.json  (Figure 6 needs this)
 python3 src/figures.py        # -> figures/*.png
 python3 src/latency_model.py  # -> out/latency_model.txt
 ```
@@ -113,7 +115,9 @@ python3 src/latency_model.py  # -> out/latency_model.txt
 | `src/analysis.py` | All metrics. `S`, `M`, entropy, Gini, dead experts, the shuffle control, the closed-form null. |
 | `src/test_analysis.py` | Unit tests on synthetic data where the answer is known. **This caught a real bug in the closed form — see below.** |
 | `src/sweep.py` | domain × layer × B × N → `out/sweep.csv`. |
-| `src/figures.py` | Figures 1–4. |
+| `src/placement.py` | The `B->infinity` limit: expert marginals, contiguous vs greedy placement, fitted in-sample and on held-out traffic → `out/placement.json`. Feeds Figure 6. |
+| `src/test_placement.py` | Placement tests on synthetic marginals: capacity is respected, `S` stays in `[1, N]`, greedy reaches the single-hot-expert floor on a marginal built to defeat contiguous, and the in-sample oracle is never worse than the held-out fit. Needs no traces. |
+| `src/figures.py` | Figures 1–6. |
 | `src/latency_model.py` | Converts a measured `S` into implied bytes and milliseconds. Derived, not measured. |
 | `src/test_latency_model.py` | Arithmetic tests for the derived model: dispatch+combine both counted, linear in `B`, `1/N` per device, and a missing sweep exits instead of printing `nan` milliseconds. Needs no traces. |
 
