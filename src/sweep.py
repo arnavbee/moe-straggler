@@ -27,7 +27,10 @@ DOMAINS = ["code", "prose", "math", "chat"]
 
 
 def load_traces():
+    """Returns (traces, n_experts) where n_experts is the count collect.py stored,
+    or None when every trace predates that field."""
     tr = {}
+    stored = set()
     for d in DOMAINS:
         p = os.path.join(DATA, "trace_%s.npz" % d)
         if not os.path.exists(p):
@@ -35,20 +38,66 @@ def load_traces():
             continue
         z = np.load(p)
         tr[d] = z["topk"]                      # (T, L, K) int8
+        if "n_experts" in z.files:
+            stored.add(int(z["n_experts"]))
+    if len(stored) > 1:
+        sys.exit("traces disagree on the expert count: %s -- they are not the "
+                 "same model, so pooling them into 'all' is meaningless"
+                 % sorted(stored))
     if len(tr) == len(DOMAINS):
         tr["all"] = np.concatenate([tr[d] for d in DOMAINS], axis=0)
-    return tr
+    return tr, (stored.pop() if stored else None)
+
+
+def resolve_n_experts(tr, stored):
+    """The expert count to group onto devices.
+
+    Prefer what collect.py recorded from the model config.  Falling back to
+    1 + the largest id in the trace is only correct if every expert was routed
+    to at least once: one expert the run never hit makes E too small, which
+    silently shifts which experts share a device and renormalises p_marg over
+    the wrong total.  So say so when that is the number being used.
+    """
+    seen = int(max(a.max() for a in tr.values())) + 1
+    if stored is None:
+        print("warning: traces carry no n_experts; inferring E=%d from the "
+              "largest routed id. Re-run collect.py to record the real count."
+              % seen, file=sys.stderr)
+        return seen
+    if seen > stored:
+        sys.exit("trace holds expert id %d but collect.py recorded only %d "
+                 "experts" % (seen - 1, stored))
+    if seen < stored:
+        print("note: %d of %d experts were never routed to"
+              % (stored - seen, stored), file=sys.stderr)
+    return stored
+
+
+def usable_device_counts(E, ns):
+    """Contiguous placement needs E/N experts per device, so drop any N that does
+    not divide E rather than letting the reshape blow up after the counting."""
+    ok = [n for n in ns if n >= 2 and E % n == 0]
+    for n in ns:
+        if n in ok:
+            continue
+        why = ("S = N * max_j P_j is identically 1 there" if n < 2
+               else "%d experts do not split evenly onto it" % E)
+        print("skipping N=%d: %s" % (n, why), file=sys.stderr)
+    if not ok:
+        sys.exit("no device count in %s divides E=%d" % (ns, E))
+    return ok
 
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    tr = load_traces()
+    tr, stored = load_traces()
     if not tr:
         sys.exit("no traces found -- run collect.py first")
     any_d = next(iter(tr.values()))
     T0, L, K = any_d.shape
-    E = int(max(a.max() for a in tr.values())) + 1
-    print("L=%d K=%d E=%d  domains=%s" % (L, K, E, list(tr)))
+    E = resolve_n_experts(tr, stored)
+    ns = usable_device_counts(E, NS)
+    print("L=%d K=%d E=%d  N=%s  domains=%s" % (L, K, E, ns, list(tr)))
 
     rows = []
     rng = np.random.default_rng(20260914)
@@ -68,7 +117,7 @@ def main():
                     continue
                 c_obs = A.expert_counts(tl, B, None, E)
                 c_shuf = [A.expert_counts(tl, B, pm, E) for pm in perms]
-                for N in NS:
+                for N in ns:
                     P = p_marg.reshape(N, E // N).sum(axis=1)
                     s_o = A.straggler(c_obs, N)
                     s_s = np.concatenate([A.straggler(c, N) for c in c_shuf])
@@ -90,6 +139,11 @@ def main():
                         "rep_top1": rep[l],
                     })
         print("%-6s done  %5.1f s" % (dom, time.time() - t0), flush=True)
+
+    if not rows:
+        sys.exit("no rows: every micro-batch size in %s needs at least 4 "
+                 "micro-batches, and the longest trace is %d tokens"
+                 % (BS, max(a.shape[0] for a in tr.values())))
 
     csv_path = os.path.join(OUT, "sweep.csv")
     with open(csv_path, "w", newline="") as f:

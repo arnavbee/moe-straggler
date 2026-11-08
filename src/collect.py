@@ -40,6 +40,7 @@ def collect_domain(model, cfg, name, device):
     toks = np.load(src)                       # (n_seq, seq_len)
     n_seq, seq_len = toks.shape
     L, K = cfg.num_hidden_layers, cfg.num_experts_per_tok
+    E = cfg.num_local_experts
 
     out = np.zeros((n_seq, seq_len, L, K), dtype=np.int8)
     start_seq = 0
@@ -81,7 +82,11 @@ def collect_domain(model, cfg, name, device):
     flat = out.reshape(n_seq * seq_len, L, K)
     seq_id = np.repeat(np.arange(n_seq, dtype=np.int32), seq_len)
     pos = np.tile(np.arange(seq_len, dtype=np.int16), n_seq)
-    np.savez_compressed(dst, topk=flat, seq_id=seq_id, pos=pos)
+    # n_experts is the model's real expert count, not the largest id that happened
+    # to be routed to.  sweep.py has to group E experts onto N devices, so an E
+    # inferred from the trace is wrong by one for every expert the run never hit.
+    np.savez_compressed(dst, topk=flat, seq_id=seq_id, pos=pos,
+                        n_experts=np.int32(E))
     for f in (part, part + ".json"):
         if os.path.exists(f):
             os.remove(f)

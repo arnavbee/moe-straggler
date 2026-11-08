@@ -96,6 +96,7 @@ python3 src/test_analysis.py  # validates the estimator on synthetic data. Also 
 python3 src/test_latency_model.py  # pins the derived payload arithmetic. No data needed.
 python3 src/build_corpus.py   # -> data/tokens_<domain>.npy
 python3 src/collect.py        # the one model run  -> data/trace_<domain>.npz
+python3 src/test_sweep.py     # pins the expert count and the usable device counts
 python3 src/sweep.py          # -> out/sweep.csv
 python3 src/test_placement.py # validates the placement search on synthetic marginals
 python3 src/placement.py      # -> out/placement.json  (Figure 6 needs this)
