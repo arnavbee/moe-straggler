@@ -3,7 +3,7 @@ Collect the routing trace.  Runs the model ONCE over the whole corpus and dumps
 per-token, per-layer top-k expert indices.  Every later analysis is offline numpy.
 
 Output per domain:  data/trace_<domain>.npz
-    topk   int8   (n_tokens, L, K)   the selected expert ids
+    topk   int8/int16 (n_tokens, L, K) the selected expert ids (see trace_dtype)
     seq_id int32  (n_tokens,)        which 1024-token sequence each token came from
     pos    int16  (n_tokens,)        position within that sequence
 
@@ -29,6 +29,28 @@ SEQ_PER_FWD = int(os.environ.get("SEQ_PER_FWD", 2))   # 1024-token sequences per
 CKPT_EVERY = int(os.environ.get("CKPT_EVERY", 20))    # checkpoint every N forwards
 
 
+def trace_dtype(n_experts):
+    """Smallest signed integer type that can hold every expert id in range.
+
+    The ids used to be cast to int8 unconditionally.  int8 stops at 127, so a
+    model with more than 128 experts (DeepSeek-V3 has 256, Qwen3-MoE 128) wrapped
+    its high experts round to negative ids with no error at all: the run finished,
+    the trace looked fine, and every straggler factor downstream was counted over
+    experts that do not exist.  Pick the width from the config instead, and refuse
+    outright rather than wrap.
+    """
+    n = int(n_experts)
+    if n < 1:
+        raise ValueError("a MoE layer needs at least one expert, got %d" % n)
+    for dt in (np.int8, np.int16, np.int32):
+        if n - 1 <= np.iinfo(dt).max:
+            return dt
+    raise ValueError("expert count %d does not fit a signed 32-bit id" % n)
+
+
+TORCH_OF = {np.int8: torch.int8, np.int16: torch.int16, np.int32: torch.int32}
+
+
 def collect_domain(model, cfg, name, device):
     src = os.path.join(DATA, "tokens_%s.npy" % name)
     dst = os.path.join(DATA, "trace_%s.npz" % name)
@@ -42,14 +64,24 @@ def collect_domain(model, cfg, name, device):
     L, K = cfg.num_hidden_layers, cfg.num_experts_per_tok
     E = cfg.num_local_experts
 
-    out = np.zeros((n_seq, seq_len, L, K), dtype=np.int8)
+    dt = trace_dtype(E)
+    out = np.zeros((n_seq, seq_len, L, K), dtype=dt)
     start_seq = 0
-    if os.path.exists(part):                  # resume
+    # A partial without its .json is a crash between the two writes, so we do not
+    # know how much of it is real.  Start the domain over instead of guessing.
+    if os.path.exists(part) and os.path.exists(part + ".json"):
         prev = np.load(part)
-        meta = json.load(open(part + ".json"))
+        with open(part + ".json") as fh:
+            meta = json.load(fh)
+        if prev.dtype != dt:
+            raise SystemExit(
+                "%s was written as %s but this config needs %s: a different model. "
+                "Delete it to start over." % (part, prev.dtype, np.dtype(dt)))
         start_seq = meta["done_seq"]
         out[:start_seq] = prev[:start_seq]
         print("%-6s resuming at sequence %d/%d" % (name, start_seq, n_seq))
+    elif os.path.exists(part):
+        print("%-6s partial has no checkpoint marker, restarting domain" % name)
 
     t0 = time.time()
     for s in range(start_seq, n_seq, SEQ_PER_FWD):
@@ -62,7 +94,7 @@ def collect_domain(model, cfg, name, device):
             stacked = torch.stack(
                 [t.float().topk(K, dim=-1).indices for t in rl], dim=1
             )                                  # (bsz*seq_len, L, K)
-            arr = stacked.to(torch.int8).cpu().numpy()
+            arr = stacked.to(TORCH_OF[dt]).cpu().numpy()
         del o, rl, stacked, batch
         out[s:e] = arr.reshape(e - s, seq_len, L, K)
         del arr
